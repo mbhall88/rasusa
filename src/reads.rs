@@ -475,7 +475,8 @@ impl Reads {
             let total_input_bases: u64 = lengths.iter().map(|&x| x as u64).sum();
 
             // calculate the depth of coverage if using coverage-based subsampling
-            if let Some(size) = self.genome_size {
+            // (--bases takes precedence, so --coverage/--genome-size are ignored when it is given)
+            if let (None, Some(size)) = (self.bases, self.genome_size) {
                 let depth_of_covg = (total_input_bases as f64) / f64::from(size);
                 info!("Input coverage is {:.2}x", depth_of_covg);
 
@@ -608,7 +609,7 @@ impl Reads {
             )? as u64;
         }
 
-        if let Some(gsize) = self.genome_size {
+        if let (None, Some(gsize)) = (self.bases, self.genome_size) {
             let actual_covg = total_kept_bases / gsize;
             // safe to unwrap self.coverage as we have already ensured genome size and coverage co-occur
             if Coverage(actual_covg as f32) < self.coverage.unwrap() {
@@ -800,6 +801,30 @@ mod tests {
         let result = reads.subsample(&source, None, &mut output);
 
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn bases_overrides_coverage_with_strict() {
+        // 2 reads * 10 bases = 20 bases, i.e. 0.02x of a 1000bp genome
+        let input = write_fastq(2, 10);
+        let source = Fastx::from_path(input.path());
+        let mut reads = default_reads(vec![input.path().to_path_buf()]);
+        reads.genome_size = Some(GenomeSize::from_str("1000").unwrap());
+        reads.coverage = Some(Coverage(5000.0));
+        reads.bases = Some(GenomeSize::from_str("10").unwrap());
+        reads.strict = true;
+
+        let mut output = Vec::new();
+        reads
+            .subsample(&source, None, &mut output)
+            .expect("--bases is reachable, so the ignored --coverage must not trip --strict");
+        assert_eq!(output.iter().filter(|&&b| b == b'@').count(), 1);
+
+        // and the --bases check still applies
+        reads.coverage = Some(Coverage(0.01));
+        reads.bases = Some(GenomeSize::from_str("100").unwrap());
+        let mut output = Vec::new();
+        assert!(reads.subsample(&source, None, &mut output).is_err());
     }
 
     #[test]
