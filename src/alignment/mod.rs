@@ -195,6 +195,40 @@ mod tests {
     }
 
     #[test]
+    fn fetch_honours_step_size_while_below_coverage() {
+        use noodles::sam::alignment::io::Write as _;
+
+        // `long` covers 1-150 and `short` 101-110. Depth 3 is never reached, so from position 1
+        // fetch should step 100bp to 101 (still inside `long`) and pick up `short` there.
+        let dir = tempfile::tempdir().unwrap();
+        let bam_path = dir.path().join("in.bam");
+        let raw = format!(
+            "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:300\n\
+             long\t0\tchr1\t1\t60\t150M\t*\t0\t0\t{}\t*\n\
+             short\t0\tchr1\t101\t60\t10M\t*\t0\t0\t{}\t*\n",
+            "A".repeat(150),
+            "A".repeat(10)
+        );
+        let mut reader = noodles::sam::io::Reader::new(raw.as_bytes());
+        let header = reader.read_header().unwrap();
+        let mut writer = noodles::bam::io::Writer::new(std::fs::File::create(&bam_path).unwrap());
+        writer.write_header(&header).unwrap();
+        for record in reader.record_bufs(&header) {
+            writer
+                .write_alignment_record(&header, &record.unwrap())
+                .unwrap();
+        }
+        writer.try_finish().unwrap();
+        drop(writer);
+        let index = noodles::bam::fs::index(&bam_path).unwrap();
+        noodles::bam::bai::fs::write(dir.path().join("in.bam.bai"), &index).unwrap();
+
+        let mut names = run_aln_get_reads_result(&bam_path, Some(42), SubsamplingStrategy::Fetch);
+        names.sort();
+        assert_eq!(names, ["long", "short"]);
+    }
+
+    #[test]
     fn test_reproducibility_fetch_same_seed() {
         let input_path = Path::new("tests/cases/test.bam");
         let seed = Some(2109);
