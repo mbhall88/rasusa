@@ -228,6 +228,78 @@ mod tests {
         assert_eq!(names, ["long", "short"]);
     }
 
+    fn write_indexed_bam(dir: &Path, sam: &str) -> PathBuf {
+        use noodles::sam::alignment::io::Write as _;
+
+        let bam_path = dir.join("in.bam");
+        let mut reader = noodles::sam::io::Reader::new(sam.as_bytes());
+        let header = reader.read_header().unwrap();
+        let mut writer = noodles::bam::io::Writer::new(std::fs::File::create(&bam_path).unwrap());
+        writer.write_header(&header).unwrap();
+        for record in reader.record_bufs(&header) {
+            writer
+                .write_alignment_record(&header, &record.unwrap())
+                .unwrap();
+        }
+        writer.try_finish().unwrap();
+        drop(writer);
+        let index = noodles::bam::fs::index(&bam_path).unwrap();
+        noodles::bam::bai::fs::write(dir.join("in.bam.bai"), &index).unwrap();
+        bam_path
+    }
+
+    // Issue https://github.com/mbhall88/rasusa/issues/246: fetch used to skip any
+    // alignment whose QNAME was already selected, so a supplementary (or secondary)
+    // record could hide the primary of the same read even when coverage was still
+    // below the target.
+    #[test]
+    fn fetch_keeps_distinct_alignments_that_share_a_read_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let bam_path = write_indexed_bam(
+            dir.path(),
+            &format!(
+                "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:c\tLN:1000\n\
+                 r1\t2048\tc\t1\t60\t200M\t*\t0\t0\t{}\t*\n\
+                 r1\t0\tc\t1\t60\t100M\t*\t0\t0\t{}\t*\n",
+                "A".repeat(200),
+                "A".repeat(100)
+            ),
+        );
+
+        // The issue reproduced the drop on seeds 1, 4, 5, and 6 of 1..=6.
+        for seed in 1..=6 {
+            let output = NamedTempFile::new().unwrap();
+            let mut aln = Alignment {
+                aln: bam_path.clone(),
+                output: Some(output.path().to_path_buf()),
+                output_format: Some(Format::Bam),
+                coverage: 10,
+                seed: Some(seed),
+                strategy: SubsamplingStrategy::Fetch,
+                swap_distance: 5,
+                step_size: 1,
+                batch_size: 10_000,
+                threads: NonZeroUsize::new(1).unwrap(),
+            };
+            aln.run().expect("Subsampling failed");
+
+            let mut reader = alignment::io::reader::Builder::default()
+                .build_from_path(output.path())
+                .unwrap();
+            let header = reader.read_header().unwrap();
+            let mut flags: Vec<u16> = reader
+                .records(&header)
+                .map(|r| u16::from(r.unwrap().flags().unwrap()))
+                .collect();
+            flags.sort_unstable();
+            assert_eq!(
+                flags,
+                [0, 2048],
+                "seed {seed}: expected primary and supplementary of r1, got {flags:?}"
+            );
+        }
+    }
+
     #[test]
     fn test_reproducibility_fetch_same_seed() {
         let input_path = Path::new("tests/cases/test.bam");

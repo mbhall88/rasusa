@@ -1,9 +1,10 @@
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashSet};
 
 use anyhow::{anyhow, Context, Result};
 use log::{info, warn};
 use rand::prelude::*;
+use rustc_hash::FxBuildHasher;
 
 use noodles::core::{Position, Region};
 use noodles::sam::alignment::Record;
@@ -14,6 +15,43 @@ use super::args::Alignment;
 use super::io::AlignmentWriter;
 use super::util::{alignment_start, extract_name, shuffle_grouped_by_position};
 use super::NameSet;
+
+/// Identity of one alignment, not one template.
+///
+/// QNAME is not unique: a read can have a primary alignment plus supplementary or
+/// secondary alignments. Fetch must treat those as distinct records so one selected
+/// alignment does not hide another of the same name while coverage is still below
+/// the target. Paired-end mate recovery still keys [`NameSet`] by QNAME.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+struct AlignmentKey {
+    name: Vec<u8>,
+    flags: u16,
+    start: usize,
+    end: usize,
+}
+
+impl AlignmentKey {
+    fn try_from_record<R: Record>(record: &R) -> Result<Self> {
+        let name = extract_name(record);
+        let flags = u16::from(record.flags()?);
+        let start = record
+            .alignment_start()
+            .transpose()?
+            .map(usize::from)
+            .unwrap_or(0);
+        let end = record
+            .alignment_end()
+            .transpose()?
+            .map(usize::from)
+            .unwrap_or(start);
+        Ok(Self {
+            name,
+            flags,
+            start,
+            end,
+        })
+    }
+}
 
 impl Alignment {
     pub(super) fn run_fetch(&self) -> Result<()> {
@@ -116,8 +154,11 @@ impl Alignment {
             let start_pos = next_pos;
 
             let mut n_reads_needed = target_depth;
-            let mut current_reads: NameSet = NameSet::default();
-            let mut heap: BinaryHeap<Reverse<(usize, Vec<u8>)>> = BinaryHeap::new();
+            // Selected alignments currently covering this position. Keyed by alignment
+            // identity, not QNAME, so primary/supplementary/secondary records of the
+            // same read can all be kept (https://github.com/mbhall88/rasusa/issues/246).
+            let mut current_reads: HashSet<AlignmentKey, FxBuildHasher> = HashSet::default();
+            let mut heap: BinaryHeap<Reverse<(usize, AlignmentKey)>> = BinaryHeap::new();
             let mut regions_below_coverage = false;
 
             // clear the cache for new chromosome
@@ -200,9 +241,9 @@ impl Alignment {
                         None => break,
                     };
 
-                    let qname: Vec<u8> = extract_name(record);
+                    let key = AlignmentKey::try_from_record(record)?;
 
-                    if current_reads.contains(&qname) {
+                    if current_reads.contains(&key) {
                         continue;
                     }
 
@@ -212,12 +253,13 @@ impl Alignment {
                         .map(usize::from)
                         .unwrap_or(next_pos);
 
-                    current_reads.insert(qname.clone());
-                    heap.push(Reverse((end, qname.clone())));
+                    current_reads.insert(key.clone());
+                    heap.push(Reverse((end, key.clone())));
 
-                    // save record names, if it is paired end data
+                    // Mate recovery is by template name, so keep QNAME here even when
+                    // several alignments of the same read are selected.
                     if paired_mode {
-                        survivor_names.insert(qname);
+                        survivor_names.insert(key.name);
                     }
 
                     // write the record
@@ -249,15 +291,14 @@ impl Alignment {
 
                 // remove smallest end position from heap and update next_pos and n_reads_needed
                 // allowing for the fact that there may be multiple reads with the same end position
-                while let Some(Reverse((end, qname))) = heap.pop() {
+                while let Some(Reverse((end, key))) = heap.pop() {
                     // because noodles using 1-based index inclusive
                     next_pos = end + 1;
 
-                    if current_reads.contains(&qname) {
-                        current_reads.remove(&qname);
+                    if current_reads.remove(&key) {
                         n_reads_needed += 1;
                     } else {
-                        return Err(anyhow!("A read in the heap was not found in the current reads set. This should not happen, please raise an issue."));
+                        return Err(anyhow!("An alignment in the heap was not found in the current reads set. This should not happen, please raise an issue."));
                     }
 
                     if heap.is_empty() {
