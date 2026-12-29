@@ -239,6 +239,12 @@ impl Alignment {
                     };
                     next_pos += jump;
                     regions_below_coverage = true;
+
+                    // the selected reads still overlap the new next_pos, so look for more reads
+                    // there before retiring any of them
+                    if jump > 0 && next_pos < chrom_len as usize {
+                        continue;
+                    }
                 }
 
                 // remove smallest end position from heap and update next_pos and n_reads_needed
