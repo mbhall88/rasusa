@@ -9,17 +9,21 @@ pub(super) fn alignment_start<R: Record>(record: &R) -> Option<noodles::core::Po
     record.alignment_start().and_then(Result::ok)
 }
 
-/// Shuffles groups of records with the same position. Assumes `records` is already sorted by
+/// Shuffles groups of records with the same `position`. Assumes `records` is already sorted by
 /// position (true of every caller: it's either a fresh position-sorted index query, or an
 /// already-sorted batch cache), so there's no need to pay for a redundant sort here.
-pub(super) fn shuffle_grouped_by_position<R: Record>(records: &mut [&R], rng: &mut impl Rng) {
+pub(super) fn shuffle_grouped_by_position<T>(
+    records: &mut [T],
+    position: impl Fn(&T) -> Option<noodles::core::Position>,
+    rng: &mut impl Rng,
+) {
     let mut start = 0;
     while start < records.len() {
-        let pos = alignment_start(records[start]);
+        let pos = position(&records[start]);
         let mut end = start + 1;
 
         // Find the end of the group with the same position
-        while end < records.len() && alignment_start(records[end]) == pos {
+        while end < records.len() && position(&records[end]) == pos {
             end += 1;
         }
 
@@ -56,7 +60,7 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(1234);
         let mut empty_records: Vec<&RecordBuf> = vec![];
 
-        shuffle_grouped_by_position(&mut empty_records, &mut rng);
+        shuffle_grouped_by_position(&mut empty_records, |r| alignment_start(*r), &mut rng);
 
         assert_eq!(empty_records.len(), 0);
     }
@@ -70,7 +74,7 @@ mod tests {
         *record.alignment_start_mut() = Position::new(100);
         let mut records: Vec<&RecordBuf> = vec![&record];
 
-        shuffle_grouped_by_position(&mut records, &mut rng);
+        shuffle_grouped_by_position(&mut records, |r| alignment_start(*r), &mut rng);
 
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].alignment_start(), Position::new(100));
@@ -90,7 +94,7 @@ mod tests {
 
         let mut records = vec![&record1, &record2, &record3];
 
-        shuffle_grouped_by_position(&mut records, &mut rng);
+        shuffle_grouped_by_position(&mut records, |r| alignment_start(*r), &mut rng);
 
         // Should still be sorted by position (single-element groups are untouched)
         assert_eq!(records.len(), 3);
@@ -126,7 +130,7 @@ mod tests {
         let mut different_orders = 0;
         for _ in 0..10 {
             let mut test_records = records.clone();
-            shuffle_grouped_by_position(&mut test_records, &mut rng);
+            shuffle_grouped_by_position(&mut test_records, |r| alignment_start(*r), &mut rng);
 
             // All should still be at position 100
             assert!(records
@@ -178,7 +182,7 @@ mod tests {
 
         let mut records = vec![&record1, &record3, &record5, &record4, &record2];
 
-        shuffle_grouped_by_position(&mut records, &mut rng);
+        shuffle_grouped_by_position(&mut records, |r| alignment_start(*r), &mut rng);
 
         // Should be sorted by position
         let positions: Vec<Position> = records
@@ -292,7 +296,7 @@ mod tests {
         let mut new_same_order_count = 0;
         for _ in 0..20 {
             let mut test_records = records.clone();
-            shuffle_grouped_by_position(&mut test_records, &mut rng);
+            shuffle_grouped_by_position(&mut test_records, |r| alignment_start(*r), &mut rng);
 
             let new_order: Vec<Vec<u8>> = test_records
                 .iter()

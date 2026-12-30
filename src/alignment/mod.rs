@@ -99,6 +99,7 @@ impl Alignment {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use noodles::sam::alignment::RecordBuf;
     use noodles_util::alignment;
     use noodles_util::alignment::io::Format;
     use std::path::{Path, PathBuf};
@@ -122,7 +123,20 @@ mod tests {
         strategy: SubsamplingStrategy,
         threads: NonZeroUsize,
     ) -> Vec<String> {
-        let target_depth = 3;
+        run_aln_get_records(input, 3, seed, strategy, threads)
+            .iter()
+            .map(|rec| String::from_utf8_lossy(rec.name().unwrap()).to_string())
+            .collect()
+    }
+
+    // run aln at the given depth and get the full records that were written
+    fn run_aln_get_records(
+        input: &Path,
+        target_depth: u32,
+        seed: Option<u64>,
+        strategy: SubsamplingStrategy,
+        threads: NonZeroUsize,
+    ) -> Vec<RecordBuf> {
         let out = NamedTempFile::new().unwrap();
 
         let mut aln1 = Alignment {
@@ -147,12 +161,60 @@ mod tests {
 
         reader
             .records(&header)
-            .map(|r| {
-                let rec = r.unwrap();
-                // Get name as String from the record
-                String::from_utf8_lossy(rec.name().unwrap()).to_string()
-            })
+            .map(|r| RecordBuf::try_from_alignment_record(&header, &r.unwrap()).unwrap())
             .collect()
+    }
+
+    // write an indexed BAM with a single 20kb reference (chr1) from (name, flags, start, cigar)
+    // tuples, which must be sorted by start
+    fn write_indexed_bam(dir: &Path, alignments: &[(&str, u16, usize, &str)]) -> PathBuf {
+        use noodles::sam::alignment::io::Write as _;
+
+        let mut raw = String::from("@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:20000\n");
+        for (name, flags, start, cigar) in alignments {
+            raw.push_str(&format!(
+                "{name}\t{flags}\tchr1\t{start}\t60\t{cigar}\t*\t0\t0\t*\t*\n"
+            ));
+        }
+
+        let bam_path = dir.join("in.bam");
+        let mut reader = noodles::sam::io::Reader::new(raw.as_bytes());
+        let header = reader.read_header().unwrap();
+        let mut writer = noodles::bam::io::Writer::new(std::fs::File::create(&bam_path).unwrap());
+        writer.write_header(&header).unwrap();
+        for record in reader.record_bufs(&header) {
+            writer
+                .write_alignment_record(&header, &record.unwrap())
+                .unwrap();
+        }
+        writer.try_finish().unwrap();
+        drop(writer);
+        let index = noodles::bam::fs::index(&bam_path).unwrap();
+        noodles::bam::bai::fs::write(dir.join("in.bam.bai"), &index).unwrap();
+
+        bam_path
+    }
+
+    // sorted (name, flags, start) of the alignments fetch keeps
+    fn fetch_kept(input: &Path, target_depth: u32, seed: u64) -> Vec<(String, u16, usize)> {
+        let mut kept: Vec<_> = run_aln_get_records(
+            input,
+            target_depth,
+            Some(seed),
+            SubsamplingStrategy::Fetch,
+            NonZeroUsize::new(1).unwrap(),
+        )
+        .iter()
+        .map(|rec| {
+            (
+                String::from_utf8_lossy(rec.name().unwrap()).to_string(),
+                rec.flags().bits(),
+                rec.alignment_start().unwrap().get(),
+            )
+        })
+        .collect();
+        kept.sort();
+        kept
     }
 
     #[test]
@@ -196,36 +258,100 @@ mod tests {
 
     #[test]
     fn fetch_honours_step_size_while_below_coverage() {
-        use noodles::sam::alignment::io::Write as _;
-
         // `long` covers 1-150 and `short` 101-110. Depth 3 is never reached, so from position 1
         // fetch should step 100bp to 101 (still inside `long`) and pick up `short` there.
         let dir = tempfile::tempdir().unwrap();
-        let bam_path = dir.path().join("in.bam");
-        let raw = format!(
-            "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:300\n\
-             long\t0\tchr1\t1\t60\t150M\t*\t0\t0\t{}\t*\n\
-             short\t0\tchr1\t101\t60\t10M\t*\t0\t0\t{}\t*\n",
-            "A".repeat(150),
-            "A".repeat(10)
+        let bam_path = write_indexed_bam(
+            dir.path(),
+            &[("long", 0, 1, "150M"), ("short", 0, 101, "10M")],
         );
-        let mut reader = noodles::sam::io::Reader::new(raw.as_bytes());
-        let header = reader.read_header().unwrap();
-        let mut writer = noodles::bam::io::Writer::new(std::fs::File::create(&bam_path).unwrap());
-        writer.write_header(&header).unwrap();
-        for record in reader.record_bufs(&header) {
-            writer
-                .write_alignment_record(&header, &record.unwrap())
-                .unwrap();
-        }
-        writer.try_finish().unwrap();
-        drop(writer);
-        let index = noodles::bam::fs::index(&bam_path).unwrap();
-        noodles::bam::bai::fs::write(dir.path().join("in.bam.bai"), &index).unwrap();
 
         let mut names = run_aln_get_reads_result(&bam_path, Some(42), SubsamplingStrategy::Fetch);
         names.sort();
         assert_eq!(names, ["long", "short"]);
+    }
+
+    #[test]
+    fn fetch_keeps_overlapping_alignments_of_the_same_read() {
+        // see issue #246
+        let dir = tempfile::tempdir().unwrap();
+        let bam_path =
+            write_indexed_bam(dir.path(), &[("r1", 2048, 1, "200M"), ("r1", 0, 1, "100M")]);
+
+        for seed in 1..=6 {
+            assert_eq!(
+                fetch_kept(&bam_path, 10, seed),
+                [("r1".to_string(), 0, 1), ("r1".to_string(), 2048, 1)],
+                "seed {seed}"
+            );
+        }
+    }
+
+    #[test]
+    fn fetch_distinguishes_alignments_of_the_same_read_by_cigar() {
+        // `r1` has two copies of a repeat that both align to 1-15000. At depth 2, when `other` is
+        // selected at position 1 so is only one of the `r1` alignments. `other` ends after the
+        // first 10kb batch, so the cache is refilled at 10501, where the remaining `r1` alignment
+        // must not be mistaken for the one that is already selected.
+        let dir = tempfile::tempdir().unwrap();
+        let bam_path = write_indexed_bam(
+            dir.path(),
+            &[
+                ("other", 0, 1, "10500M"),
+                ("r1", 2048, 1, "100H15000M300H"),
+                ("r1", 2048, 1, "300H15000M100H"),
+            ],
+        );
+
+        let mut n_with_other = 0;
+        for seed in 1..=10 {
+            let kept = fetch_kept(&bam_path, 2, seed);
+            if kept.iter().any(|(name, _, _)| name == "other") {
+                n_with_other += 1;
+                assert_eq!(kept.len(), 3, "seed {seed}: {kept:?}");
+            }
+        }
+        assert!(n_with_other > 0);
+    }
+
+    #[test]
+    fn fetch_writes_alignment_spanning_batch_cache_refill_once() {
+        // the primary is selected from the first 10kb batch and still active when the cache is
+        // refilled, at which point its supplementary is seen for the first time
+        let dir = tempfile::tempdir().unwrap();
+        let bam_path = write_indexed_bam(
+            dir.path(),
+            &[("r1", 0, 1, "15000M"), ("r1", 2048, 12000, "500M")],
+        );
+
+        assert_eq!(
+            fetch_kept(&bam_path, 3, 42),
+            [("r1".to_string(), 0, 1), ("r1".to_string(), 2048, 12000)]
+        );
+    }
+
+    #[test]
+    fn fetch_keeps_every_mapped_alignment_when_coverage_exceeds_input() {
+        let input = Path::new("tests/cases/test.bam");
+        let mut reader = alignment::io::reader::Builder::default()
+            .build_from_path(input)
+            .unwrap();
+        let header = reader.read_header().unwrap();
+        let mut expected: Vec<_> = reader
+            .records(&header)
+            .map(|r| RecordBuf::try_from_alignment_record(&header, &r.unwrap()).unwrap())
+            .filter(|rec| !rec.flags().is_unmapped())
+            .map(|rec| {
+                (
+                    String::from_utf8_lossy(rec.name().unwrap()).to_string(),
+                    rec.flags().bits(),
+                    rec.alignment_start().unwrap().get(),
+                )
+            })
+            .collect();
+        expected.sort();
+
+        assert_eq!(fetch_kept(input, 50, 1), expected);
     }
 
     #[test]
