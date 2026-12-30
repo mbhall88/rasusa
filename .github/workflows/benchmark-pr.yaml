@@ -43,7 +43,8 @@ jobs:
 
       - uses: taiki-e/install-action@v2
         with:
-          tool: hyperfine
+          # Pinned so that a new major version can't change the output bench.sh parses
+          tool: hyperfine@1.20.0
 
       - name: Install GNU time (peak RSS measurement)
         run: sudo apt-get update && sudo apt-get install -y time
@@ -68,7 +69,11 @@ jobs:
             echo "Wall time / peak RSS, ratio = head / base. Informational only - see [benches/README.md]($README_URL)."
             echo
             echo '```'
-            cat bench-compare.txt 2>/dev/null || echo "(no output captured)"
+            if [ -s bench-compare.txt ]; then
+              cat bench-compare.txt
+            else
+              echo "Benchmark failed to produce any results - see the job log"
+            fi
             echo '```'
           } | tee bench-comment.md >> "$GITHUB_STEP_SUMMARY"
 

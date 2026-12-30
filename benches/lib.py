@@ -51,6 +51,9 @@ def cmd_parse_hyperfine(args):
     with open(path) as f:
         data = json.load(f)
     r = data["results"][0]
+    # hyperfine 2 moved the wall time statistics into a per-metric summary
+    if "summary" in r:
+        r = r["summary"]["time_wall_clock"]
     print(r["mean"], r["stddev"])
 
 
@@ -82,6 +85,9 @@ def cmd_compare(args):
     base_scn = base.get("scenarios", {})
     head_scn = head.get("scenarios", {})
     names = sorted(set(base_scn) | set(head_scn))
+    if not names:
+        print("error: no scenario produced a result for either ref", file=sys.stderr)
+        sys.exit(1)
 
     header = (
         "scenario",
