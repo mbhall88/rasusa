@@ -1,7 +1,8 @@
+use std::cell::Cell;
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashSet};
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result};
 use log::{info, warn};
 use rand::prelude::*;
 
@@ -14,6 +15,42 @@ use super::args::Alignment;
 use super::io::AlignmentWriter;
 use super::util::{alignment_start, extract_name, shuffle_grouped_by_position};
 use super::NameSet;
+
+/// Identifies an alignment within a reference sequence. The read name is not enough, as a read
+/// can have several (supplementary or secondary) alignments. The CIGAR is needed because two
+/// parts of a read can align to exactly the same place, differing only in how they are clipped.
+#[derive(PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct AlignmentId {
+    name: Vec<u8>,
+    flags: u16,
+    start: Option<usize>,
+    cigar: Vec<(u8, usize)>,
+}
+
+impl AlignmentId {
+    fn new<R: Record>(record: &R) -> Result<Self> {
+        let cigar = record
+            .cigar()
+            .iter()
+            .map(|op| op.map(|op| (op.kind() as u8, op.len())))
+            .collect::<std::io::Result<_>>()?;
+
+        Ok(Self {
+            name: extract_name(record),
+            flags: record.flags()?.bits(),
+            start: alignment_start(record).map(usize::from),
+            cigar,
+        })
+    }
+}
+
+/// An alignment in the batch cache
+struct CachedAlignment {
+    record: Box<dyn Record>,
+    /// Whether this alignment has already been selected (and written). This never needs to be
+    /// unset, as by the time a selected alignment is retired we have moved past its end.
+    selected: Cell<bool>,
+}
 
 impl Alignment {
     pub(super) fn run_fetch(&self) -> Result<()> {
@@ -75,7 +112,7 @@ impl Alignment {
         // already owns rather than eagerly parsed into a `RecordBuf` -- most cached reads are
         // never selected, so paying for a full parse of every field of every read in the batch
         // would be wasted work.
-        let mut batch_cache: Vec<Box<dyn Record>> = Vec::new();
+        let mut batch_cache: Vec<CachedAlignment> = Vec::new();
 
         // how big of a chunk to grab at once
         let batch_size = self.batch_size as usize;
@@ -116,8 +153,8 @@ impl Alignment {
             let start_pos = next_pos;
 
             let mut n_reads_needed = target_depth;
-            let mut current_reads: NameSet = NameSet::default();
-            let mut heap: BinaryHeap<Reverse<(usize, Vec<u8>)>> = BinaryHeap::new();
+            // the selected alignments that we have not moved past yet, smallest end position first
+            let mut heap: BinaryHeap<Reverse<(usize, AlignmentId)>> = BinaryHeap::new();
             let mut regions_below_coverage = false;
 
             // clear the cache for new chromosome
@@ -148,12 +185,27 @@ impl Alignment {
                     // query reads that intersect the region
                     let query = reader.query(header, &region)?;
 
+                    // alignments selected from the previous batch can also be in this one, and
+                    // must not be selected again
+                    let already_selected: HashSet<&AlignmentId> =
+                        heap.iter().map(|Reverse((_, id))| id).collect();
+
                     // put them in the cache. The reader already hands back owned records, so no
                     // conversion is needed here -- only the ones actually selected below get
                     // written out.
                     for result in query {
                         let record = result?;
-                        batch_cache.push(record);
+                        // anything already selected must start before this batch, so don't bother
+                        // working out the identity of the rest
+                        let starts_before_batch =
+                            alignment_start(&record).is_none_or(|s| usize::from(s) < cache_start);
+                        let selected = starts_before_batch
+                            && !already_selected.is_empty()
+                            && already_selected.contains(&AlignmentId::new(&record)?);
+                        batch_cache.push(CachedAlignment {
+                            record,
+                            selected: Cell::new(selected),
+                        });
                     }
                 }
 
@@ -161,15 +213,16 @@ impl Alignment {
                 // similar as `reader.query(next_pos)`
 
                 // reads that overlaps at a certain position
-                let mut candidates: Vec<&Box<dyn Record>> = Vec::new();
+                let mut candidates: Vec<&CachedAlignment> = Vec::new();
                 // ignore records that start after next_pos, https://doc.rust-lang.org/std/primitive.slice.html#method.partition_point
                 // i assume the input is sorted, because it requires the index
-                let partition_idx = batch_cache.partition_point(|r| {
-                    let start = alignment_start(r).unwrap_or(Position::MIN);
+                let partition_idx = batch_cache.partition_point(|aln| {
+                    let start = alignment_start(&aln.record).unwrap_or(Position::MIN);
                     usize::from(start) <= next_pos
                 });
 
-                for record in &batch_cache[..partition_idx] {
+                for aln in &batch_cache[..partition_idx] {
+                    let record = &aln.record;
                     if paired_mode && record.flags()?.is_last_segment() {
                         continue;
                     }
@@ -179,7 +232,7 @@ impl Alignment {
 
                     // just check if next_pos "inside" the reads
                     if end >= next_pos {
-                        candidates.push(record);
+                        candidates.push(aln);
                     }
                 }
 
@@ -188,23 +241,26 @@ impl Alignment {
                 } else {
                     // the batch is already sorted by position (it came straight from an indexed
                     // query), so we only need to group-shuffle, not re-sort it first
-                    shuffle_grouped_by_position(&mut candidates, rng);
+                    shuffle_grouped_by_position(
+                        &mut candidates,
+                        |aln| alignment_start(&aln.record),
+                        rng,
+                    );
                 }
 
                 let mut num_output = 0;
                 let mut record_iter = candidates.iter().rev();
 
                 while num_output < n_reads_needed {
-                    let record = match record_iter.next() {
-                        Some(r) => *r,
+                    let aln = match record_iter.next() {
+                        Some(aln) => *aln,
                         None => break,
                     };
 
-                    let qname: Vec<u8> = extract_name(record);
-
-                    if current_reads.contains(&qname) {
+                    if aln.selected.get() {
                         continue;
                     }
+                    let record = &aln.record;
 
                     let end = record
                         .alignment_end()
@@ -212,12 +268,12 @@ impl Alignment {
                         .map(usize::from)
                         .unwrap_or(next_pos);
 
-                    current_reads.insert(qname.clone());
-                    heap.push(Reverse((end, qname.clone())));
+                    aln.selected.set(true);
+                    heap.push(Reverse((end, AlignmentId::new(record)?)));
 
                     // save record names, if it is paired end data
                     if paired_mode {
-                        survivor_names.insert(qname);
+                        survivor_names.insert(extract_name(record));
                     }
 
                     // write the record
@@ -249,25 +305,12 @@ impl Alignment {
 
                 // remove smallest end position from heap and update next_pos and n_reads_needed
                 // allowing for the fact that there may be multiple reads with the same end position
-                while let Some(Reverse((end, qname))) = heap.pop() {
+                while let Some(Reverse((end, _))) = heap.pop() {
                     // because noodles using 1-based index inclusive
                     next_pos = end + 1;
+                    n_reads_needed += 1;
 
-                    if current_reads.contains(&qname) {
-                        current_reads.remove(&qname);
-                        n_reads_needed += 1;
-                    } else {
-                        return Err(anyhow!("A read in the heap was not found in the current reads set. This should not happen, please raise an issue."));
-                    }
-
-                    if heap.is_empty() {
-                        break;
-                    }
-                    if let Some(Reverse((next_end, _))) = heap.peek() {
-                        if *next_end != end {
-                            break;
-                        }
-                    } else {
+                    if !matches!(heap.peek(), Some(Reverse((next_end, _))) if *next_end == end) {
                         break;
                     }
                 }
