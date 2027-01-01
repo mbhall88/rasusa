@@ -68,7 +68,9 @@ jobs:
         if: steps.guard.outputs.skip != 'true'
         uses: taiki-e/install-action@v2
         with:
-          tool: hyperfine
+          # Pinned as the README tables are built from hyperfine 1.x's markdown and JSON
+          # exports, both of which changed in 2.0
+          tool: hyperfine@1.20.0
 
       - name: Install filtlong, seqtk (bioconda)
         if: steps.guard.outputs.skip != 'true'
