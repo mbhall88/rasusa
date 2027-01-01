@@ -787,10 +787,10 @@ hyperfine --warmup 3 --runs 10 --export-markdown results-single.md \
 <!-- BENCH:single:START -->
 | Command | Mean [s] | Min [s] | Max [s] | Relative |
 |:---|---:|---:|---:|---:|
-| `filtlong --target_bases 220576600 tb.fq` | 25.840 ± 0.041 | 25.762 | 25.898 | 34.91 ± 0.93 |
-| `/home/runner/work/rasusa/rasusa/target/release/rasusa reads tb.fq -c 50 -g 4411532 -s 1 -o /dev/null` | 0.740 ± 0.020 | 0.728 | 0.794 | 1.00 |
+| `filtlong --target_bases 220576600 tb.fq` | 26.861 ± 0.072 | 26.744 | 26.952 | 36.03 ± 0.31 |
+| `/home/runner/work/rasusa/rasusa/target/release/rasusa reads tb.fq -c 50 -g 4411532 -s 1 -o /dev/null` | 0.746 ± 0.006 | 0.735 | 0.752 | 1.00 |
 
-**Summary**: `rasusa` ran 34.91 ± 0.93 times faster than `filtlong`.
+**Summary**: `rasusa` ran 36.03 ± 0.31 times faster than `filtlong`.
 <!-- BENCH:single:END -->
 
 ### Paired-end input
@@ -820,11 +820,11 @@ hyperfine --warmup 10 --runs 100 --export-markdown results-paired.md \
 <!-- BENCH:paired:START -->
 | Command | Mean [s] | Min [s] | Max [s] | Relative |
 |:---|---:|---:|---:|---:|
-| `seqtk sample -s 1 r1.fq 140000 > /tmp/tmp.ufWCEKfIfa/o1.fq; seqtk sample -s 1 r2.fq 140000 > /tmp/tmp.ufWCEKfIfa/o2.fq;` | 1.132 ± 0.133 | 1.044 | 2.137 | 1.19 ± 0.14 |
-| `seqtk sample -2 -s 1 r1.fq 140000 > /tmp/tmp.ufWCEKfIfa/o1.fq; seqtk sample -2 -s 1 r2.fq 140000 > /tmp/tmp.ufWCEKfIfa/o2.fq;` | 0.963 ± 0.032 | 0.869 | 1.010 | 1.01 ± 0.04 |
-| `/home/runner/work/rasusa/rasusa/target/release/rasusa reads r1.fq r2.fq -n 140000 -s 1 -o /tmp/tmp.ufWCEKfIfa/o1.fq -o /tmp/tmp.ufWCEKfIfa/o2.fq` | 0.950 ± 0.015 | 0.812 | 0.974 | 1.00 |
+| `seqtk sample -s 1 r1.fq 140000 > /tmp/tmp.YlLNKhplHU/o1.fq; seqtk sample -s 1 r2.fq 140000 > /tmp/tmp.YlLNKhplHU/o2.fq;` | 1.176 ± 0.034 | 1.083 | 1.231 | 1.21 ± 0.04 |
+| `seqtk sample -2 -s 1 r1.fq 140000 > /tmp/tmp.YlLNKhplHU/o1.fq; seqtk sample -2 -s 1 r2.fq 140000 > /tmp/tmp.YlLNKhplHU/o2.fq;` | 1.002 ± 0.030 | 0.898 | 1.045 | 1.03 ± 0.03 |
+| `/home/runner/work/rasusa/rasusa/target/release/rasusa reads r1.fq r2.fq -n 140000 -s 1 -o /tmp/tmp.YlLNKhplHU/o1.fq -o /tmp/tmp.YlLNKhplHU/o2.fq` | 0.973 ± 0.010 | 0.946 | 1.005 | 1.00 |
 
-**Summary**: `rasusa reads` ran 1.19 times faster than `seqtk` (1-pass) and 1.01 times faster than `seqtk` (2-pass)
+**Summary**: `rasusa reads` ran 1.21 times faster than `seqtk` (1-pass) and 1.03 times faster than `seqtk` (2-pass)
 <!-- BENCH:paired:END -->
 
 So, `rasusa reads` is faster than `seqtk` but doesn't require a fixed number of reads -
