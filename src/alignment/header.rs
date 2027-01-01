@@ -75,25 +75,16 @@ pub fn make_program_id_unique<'a>(
     // noodles uses an IndexMap, so .last() will guaranteed to be the most recent entry
     let last_pg_id = programs.keys().last().map(|pp| pp.to_string());
 
-    // count occurance
-    let occurrences_of_id = programs
-        .keys()
-        .filter(|pp| {
-            let id = pp.to_string();
-
-            // split "rasusa.1" ->"rasusa"
-            let id_before_last_dot = id.rfind('.').map(|i| &id[..i]).unwrap_or(&id);
-
-            id_before_last_dot == program_id
-        })
-        .count();
-
-    if occurrences_of_id == 0 {
-        (Cow::Borrowed(program_id), last_pg_id)
-    } else {
-        let new_id = format!("{program_id}.{occurrences_of_id}");
-        (Cow::Owned(new_id), last_pg_id)
+    // take the first free "<id>", "<id>.1", "<id>.2", ... so an ID with a gap in its suffixes
+    // (e.g. "rasusa" and "rasusa.2") is never handed out twice
+    let mut id = Cow::Borrowed(program_id);
+    let mut suffix = 1usize;
+    while programs.contains_key(id.as_bytes()) {
+        id = Cow::Owned(format!("{program_id}.{suffix}"));
+        suffix += 1;
     }
+
+    (id, last_pg_id)
 }
 
 #[cfg(test)]
@@ -203,5 +194,28 @@ mod tests {
             Some("samtoolsfoo.1".to_string()),
         );
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn test_make_program_id_unique_never_returns_an_existing_id() {
+        for ids in [
+            &["rasusa", "rasusa.2"][..],
+            &["rasusa.1"][..],
+            &["rasusa", "rasusa.3", "rasusa.4"][..],
+        ] {
+            let raw_header: String = ids
+                .iter()
+                .map(|id| format!("@PG\tID:{id}\tPN:rasusa\n"))
+                .collect();
+            let header: Header = raw_header.parse().unwrap();
+            let (id, previous) = make_program_id_unique(&header, "rasusa");
+            assert!(
+                !header.programs().as_ref().contains_key(id.as_bytes()),
+                "{} already in {:?}",
+                id,
+                ids
+            );
+            assert_eq!(previous.as_deref(), ids.last().copied());
+        }
     }
 }
